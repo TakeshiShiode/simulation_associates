@@ -1,0 +1,42 @@
+NUCLEO-F746ZGのブラウザ実行
+=============================
+
+QEMU 11.1.4のWasm版で、STM32CubeIDEが生成したNUCLEO-F746ZG向けの
+ELFまたはフラッシュ先頭用のBINを実行できます。
+
+.. raw:: html
+
+   <p><a id="stm32-debug-link" href="_static/stm32f746-wasm/index.html#debug">デバッグ画面を開く</a></p>
+   <script>
+   if (location.protocol === 'file:') {
+       const link = document.getElementById('stm32-debug-link');
+       link.href = new URL('/' + link.getAttribute('href'), 'http://127.0.0.1:8080').href;
+   }
+   </script>
+
+上のリンクから、ROMの実行とGDBデバッグに使う画面を開けます。
+
+「マシン一覧」に nucleo-stm32-f746 が表示されます。
+サンプルの nucleo-stm32f746.elf を選んで実行すると、起動時の命令と、
+サンプルがUSART3に出力したメッセージを確認できます。
+
+STM32CubeIDEでGDBデバッグする
+----------------------------------------------
+
+.. raw:: html
+
+   <p><a href="_static/stm32f746-wasm/qemu-wasm-gdb-relay-windows-x64.zip">Windows用GDB中継をダウンロード（x64）</a></p>
+
+初回はダウンロードしたZIPを展開し、Install-GDB-Relay.cmd をダブルクリックします。
+
+
+1. 上の **「デバッグ画面を開く」** を押して、ファームウェアのELFまたはBINを選びます。
+2. **「GDB接続待ちで起動」** を押します。Chromeが中継アプリの起動や
+   ローカル接続の許可を求めた場合は、許可してください。
+3. **「STM32CubeIDEから127.0.0.1:1234に接続できます」** と表示されたら、
+   STM32CubeIDEから接続します。接続先は 127.0.0.1:1234 です。
+   ブラウザで読み込んだファームウェアと同じビルドのELFを使います。
+
+.. raw:: html
+
+   <p><a href="_static/stm32f746-wasm/COPYING">QEMUのライセンス</a></p>

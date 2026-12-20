@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NUCLEO-F746ZG Wasm 動作確認</title>
+<style>
+body {
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - 1rem);
+    min-height: 24rem;
+    margin: .5rem;
+}
+body > :not(.log-layout) { flex-shrink: 0; }
+#help { align-self: flex-start; }
+.log-layout {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    flex: 1;
+    min-height: 0;
+}
+.log-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+}
+.log-panel header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .25rem .75rem;
+    margin-bottom: .5rem;
+}
+.log-panel h2 { margin: 0; }
+#uart, #log {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: auto;
+    padding: .75rem;
+    border: 1px solid GrayText;
+}
+@media (max-width: 720px) {
+    body { height: auto; }
+    .log-layout {
+        grid-template-columns: minmax(0, 1fr);
+        grid-auto-rows: minmax(12rem, 46dvh);
+    }
+}
+</style>
+<h1>NUCLEO-F746ZG Wasm 動作確認</h1>
+<p id="status" role="status">Wasmの実行環境を確認しています。</p>
+<button id="help" disabled>マシン一覧</button>
+<p>
+  <label>STM32F746ZGのELFまたはBIN <input id="rom" type="file" accept=".bin,.elf"></label>
+  <button id="run" disabled>ROMを実行（トレース表示）</button>
+  <button id="debug" hidden disabled>GDB接続待ちで起動</button>
+  <button id="reset">停止して再読み込み</button>
+</p>
+<div class="log-layout">
+  <section class="log-panel" aria-labelledby="uart-title">
+    <header>
+      <h2 id="uart-title">USART3</h2>
+      <label><input id="uart-lines" type="checkbox"> 1文字ずつ改行</label>
+    </header>
+    <pre id="uart" tabindex="0" aria-label="USART3の受信ログ"></pre>
+  </section>
+  <section class="log-panel" aria-labelledby="run-log-title">
+    <header><h2 id="run-log-title">実行ログ</h2></header>
+    <pre id="log" tabindex="0" aria-label="実行ログ"></pre>
+  </section>
+</div>
+<script type="module">
+const helpButton = document.getElementById('help');
+const runButton = document.getElementById('run');
+const debugButton = document.getElementById('debug');
+const fileInput = document.getElementById('rom');
+const log = document.getElementById('log');
+const status = document.getElementById('status');
+const build = 'stm32f746-initial';
+const buildUrl = filename => new URL('./' + filename + '?v=' + build, location.href).href;
+const flashBase = 0x08000000;
+const flashSize = 1024 * 1024;
+const hex = value => '0x' + value.toString(16);
+
+function romOptions(bytes, debug) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const isElf = bytes.length >= 52 && view.getUint32(0) === 0x7f454c46;
+    let entry, path;
+    if (isElf) {
+        if (bytes[4] !== 1 || bytes[5] !== 1 || view.getUint16(18, true) !== 40) {
+            throw new Error('32ビット・リトルエンディアンのARM ELFを選択してください。');
+        }
+        entry = view.getUint32(24, true);
+        path = '/firmware.elf';
+    } else {
+        if (bytes.length < 8 || bytes.length > flashSize) {
+            throw new Error('フラッシュ先頭用のBIN（8バイト以上、1 MiB以下）を選択してください。');
+        }
+        entry = view.getUint32(4, true);
+        path = '/firmware.bin';
+    }
+    const codeAddress = entry - (entry % 2);
+    if (codeAddress < flashBase || codeAddress >= flashBase + flashSize) {
+        throw new Error('開始アドレス ' + hex(entry) + ' がSTM32F746ZGのフラッシュ範囲外です。');
+    }
+    const traceEnd = Math.min(codeAddress + 255, flashBase + flashSize - 1);
+    const runArgs = debug
+        ? ['-S', '-chardev', 'socket,id=gdbws,host=127.0.0.1,port=8765,server=off,ipv4=on',
+           '-gdb', 'chardev:gdbws']
+        : ['-d', 'in_asm,exec', '-dfilter', hex(codeAddress) + '..' + hex(traceEnd)];
+    return {
+        entry,
+        args: ['-M', 'nucleo-stm32-f746', '-display', 'none', '-serial', 'null', '-serial', 'null',
+               '-serial', 'file:/usart3.log', '-monitor', 'none', '-nodefaults',
+               '-kernel', path,
+               ...runArgs],
+        preRun: [module => module.FS.writeFile(path, bytes)]
+    };
+}
+
+function readSerial(fs) {
+    const uart = document.getElementById('uart');
+    const onePerLine = document.getElementById('uart-lines');
+    const path = '/usart3.log';
+    const chunk = new Uint8Array(4096);
+    const decoder = new TextDecoder();
+    let offset = 0;
+    let received = '';
+
+    function render() {
+        const following = uart.scrollHeight - uart.clientHeight - uart.scrollTop <= 8;
+        uart.textContent = onePerLine.checked
+            ? received.split(/\r\n|\r|\n/).map(line => Array.from(line).join('\n')).join('\n')
+            : received;
+        if (following) {
+            uart.scrollTop = uart.scrollHeight;
+        }
+    }
+
+    onePerLine.addEventListener('change', render);
+    function update() {
+        if (!fs.analyzePath(path).exists) {
+            return;
+        }
+        const stream = fs.open(path, 'r');
+        try {
+            const count = fs.read(stream, chunk, 0, chunk.length, offset);
+            if (count > 0) {
+                offset += count;
+                received = (received + decoder.decode(chunk.subarray(0, count), {stream: true})).slice(-16000);
+                render();
+            }
+        } finally {
+            fs.close(stream);
+        }
+    }
+    const timer = setInterval(update, 200);
+    return () => {
+        clearInterval(timer);
+        update();
+    };
+}
+
+async function run(options) {
+    helpButton.disabled = true;
+    runButton.disabled = true;
+    debugButton.disabled = true;
+    fileInput.disabled = true;
+    let lines = 0;
+    const append = line => { log.textContent += line + '\n'; };
+    const print = line => {
+        if (line.startsWith('Linking TBs ')) {
+            return;
+        }
+        if (line.startsWith('program exited (with status:') ||
+            line.startsWith('qemu-system-arm:')) {
+            append(line);
+            return;
+        }
+        if (lines < 150) {
+            append(line);
+        } else if (lines === 150) {
+            append('Trace display limit reached. This limit only affects logging.');
+        }
+        ++lines;
+    };
+    try {
+        if (!crossOriginIsolated) {
+            throw new Error('Cross-origin isolation is required for Wasm threads.');
+        }
+        const moduleUrl = buildUrl('qemu-system-arm.js');
+        const {default: runQemu} = await import(moduleUrl);
+        let stopSerial;
+        const instance = await runQemu({
+            ...options,
+            mainScriptUrlOrBlob: moduleUrl,
+            locateFile: filename => buildUrl(filename),
+            print,
+            printErr: print,
+            onExit: status => {
+                stopSerial?.();
+                append('Exit status: ' + status);
+            },
+            onAbort: reason => {
+                stopSerial?.();
+                append('QEMU aborted: ' + reason);
+            }
+        });
+        stopSerial = readSerial(instance.FS);
+    } catch (error) {
+        append(String(error));
+    }
+}
+
+helpButton.onclick = () => {
+    helpButton.disabled = true;
+    runButton.disabled = true;
+    debugButton.disabled = true;
+    log.textContent = 'マシン一覧を取得しています。\n';
+    const worker = new Worker(buildUrl('machine-help.js'), {type: 'module'});
+    const finish = () => {
+        worker.terminate();
+        helpButton.disabled = false;
+        runButton.disabled = false;
+        debugButton.disabled = false;
+    };
+    worker.onmessage = ({data}) => {
+        if (data.line) {
+            log.textContent += data.line + '\n';
+        }
+        if (data.done) {
+            finish();
+        }
+    };
+    worker.onerror = event => {
+        log.textContent += event.message + '\n';
+        finish();
+    };
+};
+async function waitForRelay(expected) {
+    const deadline = performance.now() + 20000;
+    let state = '';
+    while (performance.now() < deadline) {
+        try {
+            const response = await fetch('http://127.0.0.1:8765/status', {
+                cache: 'no-store',
+                targetAddressSpace: 'loopback',
+                signal: AbortSignal.timeout(1000)
+            });
+            if (response.ok) {
+                state = await response.text();
+                if (state === 'rx62t-gdb:' + expected) {
+                    return;
+                }
+            }
+        } catch {
+            // The relay may still be starting.
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    if (expected === 'ready' && state === 'rx62t-gdb:connected') {
+        throw new Error('別のページがGDB中継を使用中です。そのページで実行を停止してください。');
+    }
+    throw new Error(expected === 'ready'
+        ? 'GDB中継を起動できませんでした。Windowsのアプリ登録と、ブラウザで起動を許可したか確認してください。'
+        : 'QEMUがGDB中継に接続できませんでした。ログを確認し、ページを再読み込みしてください。');
+}
+
+async function runRom(debug) {
+    const file = fileInput.files[0];
+    if (!file) {
+        status.textContent = 'STM32F746ZGのELFまたはBINファイルを選択してください。';
+        return;
+    }
+    helpButton.disabled = true;
+    runButton.disabled = true;
+    debugButton.disabled = true;
+    try {
+        if (debug) {
+            status.textContent = 'WindowsのGDB中継を起動しています。確認画面が出た場合は、中継アプリを開いてください。';
+            location.href = 'rx62t-debug://start';
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const {entry, args, preRun} = romOptions(bytes, debug);
+        if (debug) {
+            await waitForRelay('ready');
+        }
+        log.textContent = file.name + ' | Start address ' + hex(entry) + '\nLoading QEMU...\n';
+        status.textContent = debug ? 'QEMUをGDB待機状態で起動しています。' : 'ROMを実行しています。';
+        const running = run({arguments: args, preRun});
+        if (debug) {
+            try {
+                await waitForRelay('connected');
+                status.textContent = 'STM32CubeIDEから127.0.0.1:1234に接続できます。';
+                log.textContent += status.textContent + '\n';
+            } catch (error) {
+                status.textContent = error.message;
+                log.textContent += error.message + '\n';
+            }
+        }
+        await running;
+    } catch (error) {
+        status.textContent = error.message;
+        helpButton.disabled = false;
+        runButton.disabled = false;
+        debugButton.disabled = false;
+    }
+}
+runButton.onclick = () => runRom(false);
+debugButton.onclick = () => runRom(true);
+document.getElementById('reset').onclick = () => location.reload();
+
+async function preparePage() {
+    if (location.protocol === 'file:') {
+        const link = document.createElement('a');
+        link.href = 'http://127.0.0.1:8080/_static/stm32f746-wasm/index.html#debug';
+        link.textContent = '8080番のGDBデバッグ画面を開く';
+        status.replaceChildren(link);
+        return;
+    }
+    if (crossOriginIsolated) {
+        try {
+            const asset = await fetch(buildUrl('qemu-system-arm.wasm'), {method: 'HEAD'});
+            if (!asset.ok) {
+                status.textContent = 'STM32向けのWasmがまだ配置されていません。';
+                return;
+            }
+        } catch {
+            status.textContent = 'STM32向けのWasmの配信を確認できませんでした。';
+            return;
+        }
+        status.textContent = 'ROMを選択して実行してください。選択したファイルはブラウザ内で読み込みます。';
+        helpButton.disabled = false;
+        runButton.disabled = false;
+        const localPreview = location.origin === 'http://127.0.0.1:8080';
+        const publicPage = location.origin === 'https://takeshishiode.github.io' &&
+            location.pathname.startsWith('/simulation_associates/_static/stm32f746-wasm/');
+        debugButton.hidden = !localPreview && !publicPage;
+        debugButton.disabled = debugButton.hidden;
+        return;
+    }
+    if (!('serviceWorker' in navigator) || navigator.serviceWorker.controller) {
+        status.textContent = 'Wasmスレッドを有効にできませんでした。HTTPSまたはlocalhostで、ページを通常の再読み込みで開いてください。';
+        return;
+    }
+    try {
+        navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), {once: true});
+        await navigator.serviceWorker.register('./isolate.js');
+    } catch (error) {
+        status.textContent = 'Service Workerの登録に失敗しました。 ' + error;
+    }
+}
+preparePage();
+</script>
+</html>
